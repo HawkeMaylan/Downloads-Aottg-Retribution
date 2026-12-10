@@ -1,0 +1,165 @@
+# Copies every build (and update patch) from the Google Drive folders into this repository's releases, so the
+# launcher has a backup when Drive's daily download limit is hit.
+#   - Main folder builds        -> normal releases
+#   - Early Access folder builds -> pre-releases (tag starts with "ea-")
+#   - "Old to New.aotpatch"      -> attached to the release of the build it leads to
+# Runs every day by itself, and whenever you press "Run workflow" on the Actions tab. Builds already copied are
+# skipped, so a run only downloads what's new. Nothing is ever deleted here: removing a build from Drive leaves its
+# backup in place (delete the release by hand if you want it gone).
+#
+# Put this file in the downloads repository at:  .github/workflows/sync-builds.yml
+
+name: Sync builds from Drive
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 7 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-builds
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Copy new builds from Drive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MAIN_FOLDER: 1X3YbFx0BvB1SdLvM9tMNMSKfiZpv0Lc3
+          EA_FOLDER: 1M2L_e0va4ibRcK0WnTMSUBzncWcB2hy-
+        shell: python
+        run: |
+          import json, os, re, subprocess, sys, urllib.request
+
+          REPO = os.environ["REPO"]
+          UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"}
+          WORK = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "builds")
+          os.makedirs(WORK, exist_ok=True)
+
+          def get(url):
+              with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as r:
+                  return r.read().decode("utf-8", "replace")
+
+          def list_folder(fid):
+              page = get("https://drive.google.com/drive/folders/" + fid)
+              m = re.search(r"window\['_DRIVE_ivd'\]\s*=\s*'(.*?)';", page, re.S)
+              if not m:
+                  sys.exit("Couldn't read Drive folder %s (is it shared as 'Anyone with the link'?)" % fid)
+              raw = re.sub(r"\\x([0-9a-fA-F]{2})", lambda x: chr(int(x.group(1), 16)), m.group(1))
+              raw = raw.replace("\\/", "/").replace("\\\\", "\\")
+              data = json.loads(raw)
+              files = []
+              for e in (data[0] or []):
+                  files.append({"id": e[0], "name": e[2].strip(), "mime": e[3] or "",
+                                "modified": (e[10] if len(e) > 10 and e[10] else 0),
+                                "size": int(e[13]) if len(e) > 13 and e[13] else 0})
+              return files
+
+          def run(*args, capture=False):
+              print("+", " ".join(args), flush=True)
+              if capture:
+                  return subprocess.run(args, check=True, capture_output=True, text=True).stdout
+              subprocess.run(args, check=True)
+
+          # What's already here: tag -> set of asset labels (original file names).
+          existing = {}
+          out = run("gh", "api", "--paginate", "repos/%s/releases?per_page=100" % REPO,
+                    "--jq", ".[] | {tag: .tag_name, files: [.assets[] | (if (.label // \"\") != \"\" then .label else .name end)]}", capture=True)
+          for line in out.splitlines():
+              if line.strip():
+                  r = json.loads(line)
+                  existing[r["tag"]] = set(r["files"])
+
+          def tag_for(name, ea):
+              t = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "build"
+              return ("ea-" + t) if ea else t
+
+          def download(f):
+              path = os.path.join(WORK, re.sub(r"[^A-Za-z0-9._-]+", ".", f["name"]))
+              url = "https://drive.usercontent.google.com/download?id=%s&export=download&confirm=t" % f["id"]
+              print("Downloading %s (%.2f GB)" % (f["name"], f["size"] / 2**30), flush=True)
+              with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=600) as r:
+                  if "text/html" in (r.headers.get("Content-Type") or ""):
+                      raise RuntimeError("Drive returned a web page instead of %s (daily limit hit, or not shared publicly)" % f["name"])
+                  with open(path, "wb") as out:
+                      while True:
+                          chunk = r.read(1 << 22)
+                          if not chunk:
+                              break
+                          out.write(chunk)
+              got = os.path.getsize(path)
+              if f["size"] and got != f["size"]:
+                  os.remove(path)
+                  raise RuntimeError("%s came down as %d bytes instead of %d" % (f["name"], got, f["size"]))
+              return path
+
+          failures = []
+          for channel, fid, ea in (("Main", os.environ["MAIN_FOLDER"], False), ("Early Access", os.environ["EA_FOLDER"], True)):
+              files = list_folder(fid)
+              for sub in [x for x in files if "folder" in x["mime"] and x["name"].lower() == "patches"]:
+                  files += list_folder(sub["id"])
+              zips = sorted([x for x in files if x["name"].lower().endswith(".zip")], key=lambda x: x["modified"])
+              patches = [x for x in files if x["name"].lower().endswith(".aotpatch")]
+              names = {z["name"][:-4].strip(): z for z in zips}
+              print("== %s: %d builds, %d patches" % (channel, len(zips), len(patches)), flush=True)
+
+              # Builds, oldest first so the newest ends up as the newest release.
+              for z in zips:
+                  name = z["name"][:-4].strip()
+                  tag = tag_for(name, ea)
+                  if z["name"] in existing.get(tag, set()):
+                      print("Already backed up: " + z["name"])
+                      continue
+                  try:
+                      path = download(z)
+                      if tag not in existing:
+                          args = ["gh", "release", "create", tag, "--repo", REPO, "--title", name,
+                                  "--notes", "%s build, copied from the %s Drive folder." % (channel, channel)]
+                          if ea:
+                              args += ["--prerelease"]
+                          run(*args)
+                          existing[tag] = set()
+                      run("gh", "release", "upload", tag, path + "#" + z["name"], "--repo", REPO, "--clobber")
+                      existing[tag].add(z["name"])
+                      os.remove(path)
+                  except Exception as e:
+                      print("::warning::%s: %s" % (z["name"], e))
+                      failures.append(z["name"])
+
+              # Patches go with the build they lead to ("Old to New.aotpatch" -> New's release).
+              for p in patches:
+                  stem = p["name"][: -len(".aotpatch")].strip()
+                  target = None
+                  for m in re.finditer(r" to ", stem, re.I):
+                      if stem[m.end():].strip() in names:
+                          target = stem[m.end():].strip()
+                          break
+                  if target is None:
+                      print("Skipping %s: its build isn't in the %s folder" % (p["name"], channel))
+                      continue
+                  tag = tag_for(target, ea)
+                  if tag not in existing:
+                      print("Skipping %s: %s isn't backed up yet" % (p["name"], target))
+                      continue
+                  if p["name"] in existing[tag]:
+                      print("Already backed up: " + p["name"])
+                      continue
+                  try:
+                      path = download(p)
+                      run("gh", "release", "upload", tag, path + "#" + p["name"], "--repo", REPO, "--clobber")
+                      existing[tag].add(p["name"])
+                      os.remove(path)
+                  except Exception as e:
+                      print("::warning::%s: %s" % (p["name"], e))
+                      failures.append(p["name"])
+
+          if failures:
+              sys.exit("Not copied this time (the next run tries again): " + ", ".join(failures))
+          print("All builds are backed up.")
