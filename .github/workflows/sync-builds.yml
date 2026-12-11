@@ -37,6 +37,10 @@ jobs:
           # Spare folder: zips/patches here with the same file names (or Drive copies of them) are tried when the
           # main folder's file has hit Drive's daily limit. Builds are never created from it.
           SPARE_FOLDER: 1_yRzVFkaFaAV72kygo5uDXUnRcCyW5f8
+          # The launcher's folder: its newest "... Launcher X.Y.Z.exe" gets a "Launcher X.Y.Z" release (marked Latest,
+          # so github.com/<repo>/releases/latest is always the launcher). Launchers update themselves from it when
+          # the Drive copy has hit its daily limit.
+          LAUNCHER_FOLDER: 1mnt4lC8XUGRMPwZ_kkev_XWHdPFhIxuB
         shell: python
         run: |
           import json, os, re, subprocess, sys, urllib.request
@@ -180,6 +184,7 @@ jobs:
                                   "--notes", "%s build, copied from the %s Drive folder." % (channel, channel)]
                           if ea:
                               args += ["--prerelease"]
+                          args += ["--latest=false"]   # "Latest" is kept for the launcher
                           run(*args)
                           existing[tag] = set()
                       run("gh", "release", "upload", tag, path + "#" + z["name"], "--repo", REPO, "--clobber")
@@ -215,6 +220,43 @@ jobs:
                   except Exception as e:
                       print("::warning::%s: %s" % (p["name"], e))
                       failures.append(p["name"])
+
+          # The launcher: newest version in its folder (copies and the spare folder are fallbacks), exe only, so
+          # older launchers never mistake it for a game build.
+          try:
+              lfiles = list_folder(os.environ["LAUNCHER_FOLDER"]) if os.environ.get("LAUNCHER_FOLDER") else []
+          except BaseException as e:
+              print("::warning::Couldn't read the launcher folder: %s" % e)
+              lfiles = []
+          def launcher_version(name):
+              if not name.lower().endswith(".exe") or "launcher" not in name.lower():
+                  return None
+              m = re.search(r"(\d+\.\d+(?:\.\d+){0,2})", name[:-4])
+              return tuple(int(x) for x in m.group(1).split(".")) if m else None
+          exes = [x for x in lfiles + spare if launcher_version(x["name"])]
+          if exes:
+              newest = max(launcher_version(x["name"]) for x in exes)
+              ver = ".".join(str(x) for x in newest)
+              tag = "launcher-" + ver
+              pick = [x for x in exes if launcher_version(x["name"]) == newest]
+              pick.sort(key=lambda x: (x not in lfiles, copy_of(x["name"][:-4]) is not None, -x["modified"]))
+              label = next((x["name"] for x in pick if copy_of(x["name"][:-4]) is None), "AoTTG 2 Retribution Launcher %s.exe" % ver)
+              print("== Launcher: newest is %s" % ver, flush=True)
+              if label in existing.get(tag, set()):
+                  print("Already backed up: " + label)
+              else:
+                  try:
+                      path = download_any(pick)
+                      if tag not in existing:
+                          run("gh", "release", "create", tag, "--repo", REPO, "--title", "Launcher " + ver, "--latest",
+                              "--notes", "The AoTTG 2 Retribution launcher %s. Download the exe and run it; it sets itself up and keeps itself updated." % ver)
+                          existing[tag] = set()
+                      run("gh", "release", "upload", tag, path + "#" + label, "--repo", REPO, "--clobber")
+                      existing[tag].add(label)
+                      os.remove(path)
+                  except Exception as e:
+                      print("::warning::%s: %s" % (label, e))
+                      failures.append(label)
 
           if failures:
               sys.exit("Not copied this time (the next run tries again): " + ", ".join(failures))
